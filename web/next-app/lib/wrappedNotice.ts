@@ -1,16 +1,26 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import { getGuestId, getUserInfo } from './auth'
 
 const NOTICE_EVENT = 'mathua-wrapped-notice-changed'
 
+function noticeScope(): string {
+  if (typeof window === 'undefined') return 'anon'
+  const userId = getUserInfo()?.student_id?.trim()
+  if (userId) return userId
+  const guestId = getGuestId()?.trim()
+  if (guestId) return guestId
+  return 'anon'
+}
+
 function storageKey(year: number): string {
-  return `mathua_wrapped_notice_v1_${year}`
+  return `mathua_wrapped_notice_v2_${year}_${noticeScope()}`
 }
 
 /**
- * Returns true if the learner has neither opened Wrapped for `year` nor cleared
- * the seasonal announcement banner/card yet.
+ * Returns true if the current learner has neither opened Wrapped for `year` nor
+ * cleared the seasonal announcement banner/card yet.
  */
 export function isWrappedNoticePending(year: number): boolean {
   if (year <= 0 || typeof window === 'undefined') return false
@@ -56,9 +66,11 @@ export function useWrappedNoticePending(year: number): {
     const sync = () => setPending(isWrappedNoticePending(year))
     sync()
     window.addEventListener(NOTICE_EVENT, sync)
+    window.addEventListener('auth-changed', sync)
     window.addEventListener('storage', sync)
     return () => {
       window.removeEventListener(NOTICE_EVENT, sync)
+      window.removeEventListener('auth-changed', sync)
       window.removeEventListener('storage', sync)
     }
   }, [year])

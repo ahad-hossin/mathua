@@ -93,7 +93,7 @@ export async function authedFetch(input: RequestInfo | URL, init: FetchInit = {}
   let lastError: unknown
   for (let attempt = 0; ; attempt++) {
     const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(), ms)
+    const timer = setTimeout(() => ctrl.abort(new DOMException('Request timed out', 'AbortError')), ms)
     // A caller-provided signal still wins: aborting it aborts ours.
     if (fetchInit.signal) {
       const caller = fetchInit.signal

@@ -17,6 +17,7 @@ import { useAuthState } from '@/hooks/useAuthState'
 // page is where a learner can see what arrived last month and what kind it was.
 const KINDS: Array<{ value: string; label: string }> = [
   { value: '', label: 'All kinds' },
+  { value: 'wrapped', label: 'Wrapped' },
   { value: 'direct_message', label: 'Messages' },
   { value: 'review', label: 'Reviews' },
   { value: 'study', label: 'Study' },

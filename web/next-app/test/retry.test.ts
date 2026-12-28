@@ -126,4 +126,27 @@ describe('authedFetch retries', () => {
     ).rejects.toThrow()
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
+
+  it('aborts timed-out requests with a clear AbortError message', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi.fn().mockImplementation((_url: unknown, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(init.signal?.reason ?? new DOMException('aborted', 'AbortError'))
+        })
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const pending = authedFetch('https://api.test/api/admin/wrapped/freeze', {
+      method: 'POST',
+      timeoutMs: 1000,
+    })
+    const handled = pending.catch((err: unknown) => err)
+    await vi.advanceTimersByTimeAsync(1100)
+    const err = await handled
+    expect(err).toBeInstanceOf(DOMException)
+    expect((err as DOMException).name).toBe('AbortError')
+    expect((err as DOMException).message).toBe('Request timed out')
+  })
 })

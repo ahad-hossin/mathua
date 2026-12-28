@@ -20,6 +20,8 @@ const (
 	MilestoneKind = "milestone"
 	// InactivityKind nudges a learner who has not studied for a while.
 	InactivityKind = "inactivity"
+	// WrappedKind announces that a learner's annual Mathua Wrapped is ready.
+	WrappedKind = "wrapped"
 
 	reviewScanKind     = "review"
 	studyScanKind      = "study"

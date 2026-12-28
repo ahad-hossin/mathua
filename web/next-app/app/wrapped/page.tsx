@@ -220,7 +220,7 @@ function WrappedPageContent() {
             share={data.share}
             history={history}
             isDemo={isDemo}
-            readOnlyPreview={isDemo}
+            readOnlyPreview={isDemo || data.campaign?.status !== 'published'}
           />
         )}
       </div>

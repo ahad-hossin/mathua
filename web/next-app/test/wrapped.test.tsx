@@ -42,6 +42,7 @@ vi.mock('../lib/wrappedApi', async (importOriginal) => ({
   getAdminWrapped: vi.fn(),
   freezeAdminWrapped: vi.fn(),
   publishAdminWrapped: vi.fn(),
+  notifyAdminWrapped: vi.fn(),
   previewAdminWrapped: vi.fn(),
   regenerateAdminWrapped: vi.fn(),
   revokeAdminWrappedTitle: vi.fn(),
@@ -703,8 +704,9 @@ describe('Canvas 2D share-card renderer', () => {
     expect(screen.getByRole('dialog', { name: /Compare with a friend/i })).toBeTruthy()
   })
 
-  it('shows seasonal WrappedReadyNotice on /profile and app pages until opened or cleared', () => {
-    window.localStorage.removeItem('mathua_wrapped_notice_v1_2026')
+  it('shows seasonal WrappedReadyNotice on /profile and app pages until opened or cleared and isolates per account', () => {
+    window.localStorage.clear()
+    window.localStorage.setItem('mathua_user', JSON.stringify({ student_id: 'owner-1', name: 'Owner' }))
     expect(isWrappedNoticePending(2026)).toBe(true)
 
     const { unmount } = render(<WrappedReadyNotice year={2026} variant="card" />)
@@ -714,7 +716,9 @@ describe('Canvas 2D share-card renderer', () => {
     expect(isWrappedNoticePending(2026)).toBe(false)
     unmount()
 
-    window.localStorage.removeItem('mathua_wrapped_notice_v1_2026')
+    // Switching to another user in the same browser keeps their notice pending.
+    window.localStorage.setItem('mathua_user', JSON.stringify({ student_id: 'learner-2', name: 'Learner' }))
+    expect(isWrappedNoticePending(2026)).toBe(true)
     render(<WrappedReadyNotice year={2026} variant="banner" />)
     expect(screen.getByText(/Your 2026 Mathua Wrapped is ready/i)).toBeTruthy()
     markWrappedOpened(2026)

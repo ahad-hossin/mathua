@@ -49,6 +49,13 @@ func InactivityText(days int) (title, body string) {
 	return "Ready for a short session?", fmt.Sprintf("It has been %d days since your last session. One review is enough to pick the thread back up.", days)
 }
 
+// WrappedReadyText announces that a learner's annual Mathua Wrapped campaign
+// is published and ready to open.
+func WrappedReadyText(year int) (title, body string) {
+	return fmt.Sprintf("Your %d Mathua Wrapped is ready", year),
+		fmt.Sprintf("Your %d year in mathematics is live. Open your story, 3D learning skyline and shareable cards.", year)
+}
+
 // ReminderEmail renders the email body for one delivery job. Every link is
 // absolute, the direct action comes first, and the unsubscribe link is the
 // final line so it is never hidden behind a preference page. The action label
@@ -121,6 +128,8 @@ func defaultDigestTitle(kind string) string {
 		return "A milestone reached"
 	case InactivityKind:
 		return "Ready for a short session?"
+	case WrappedKind:
+		return "Mathua Wrapped is ready"
 	case "direct_message":
 		return "Message from Mathua"
 	default:
@@ -141,6 +150,8 @@ func ReminderActionLabel(kind string) string {
 		return "See your progress"
 	case InactivityKind:
 		return "Start a short session"
+	case WrappedKind:
+		return "Unwrap your year"
 	case "direct_message":
 		return "Read and reply"
 	default:

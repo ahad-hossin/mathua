@@ -29,6 +29,7 @@ import { Button } from '../ui/button'
 import { Card } from '../ui/card'
 import { Input } from '../ui/input'
 import { Separator } from '../ui/separator'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../ui/tabs'
 import { getSettings } from '../../lib/api'
 import { getUserInfo } from '../../lib/auth'
@@ -1319,27 +1320,35 @@ export default function WrappedDeck({
 
                     {layoutOptions.length > 1 && (
                       <div className="space-y-2">
-                        <p className="font-mono text-[11px] text-mathua-muted">Card design</p>
-                        <div className="flex flex-wrap gap-2">
-                          {layoutOptions.map((opt) => (
-                            <Button
-                              key={opt.id}
-                              type="button"
-                              variant={cardLayout === opt.id ? 'default' : 'outline'}
-                              aria-label={`${opt.shortLabel} (${opt.label})`}
-                              aria-pressed={cardLayout === opt.id}
-                              onClick={() => setCardLayout(opt.id)}
-                            >
-                              {opt.shortLabel}
-                            </Button>
-                          ))}
-                        </div>
+                        <label
+                          htmlFor="wrapped-card-design"
+                          className="block font-mono text-[11px] text-mathua-muted"
+                        >
+                          Card design
+                        </label>
+                        <Select value={cardLayout} onValueChange={(value) => setCardLayout(value as CardLayout)}>
+                          <SelectTrigger id="wrapped-card-design" className="h-11 text-xs">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {layoutOptions.map((opt) => (
+                              <SelectItem key={opt.id} value={opt.id} className="min-h-[44px] py-2 text-xs">
+                                {opt.label}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
                       </div>
                     )}
 
                     <div className="space-y-2">
-                      <p className="font-mono text-[11px] text-mathua-muted">Card theme</p>
-                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3" role="group" aria-label="Card color theme">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="font-mono text-[11px] text-mathua-muted">Card theme</p>
+                        <span className="font-mono text-[11px] text-mathua-secondary">
+                          {activeThemeOption?.label}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Card color theme">
                         {CARD_THEME_OPTIONS.map((t) => {
                           const active = cardTheme === t.id
                           return (
@@ -1350,19 +1359,18 @@ export default function WrappedDeck({
                               aria-label={t.label}
                               aria-pressed={active}
                               onClick={() => setCardTheme(t.id)}
-                              className={`flex min-h-[44px] items-center gap-2 border px-3 py-2 text-left font-mono text-xs transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-mathua-blue ${
+                              className={`flex h-11 w-11 items-center justify-center border transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-mathua-blue ${
                                 active
-                                  ? 'border-mathua-blue bg-mathua-blue-faint text-mathua-blue'
-                                  : 'border-mathua-border text-mathua-secondary hover:border-mathua-blue hover:text-mathua-primary'
+                                  ? 'border-mathua-blue bg-mathua-blue-faint'
+                                  : 'border-mathua-border hover:border-mathua-blue'
                               }`}
                             >
                               <span
-                                className="h-5 w-5 shrink-0 rounded-full border border-mathua-border"
+                                className="h-6 w-6 rounded-full border border-mathua-border"
                                 style={{
                                   background: `linear-gradient(135deg, ${t.swatch[0]} 50%, ${t.swatch[1]} 50%)`,
                                 }}
                               />
-                              <span className="leading-tight">{t.label}</span>
                             </button>
                           )
                         })}

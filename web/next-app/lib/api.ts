@@ -307,6 +307,9 @@ export function getErrorMessage(err: unknown): string {
     if (typeof e.serverMessage === 'string' && e.serverMessage) return e.serverMessage
     return err.message
   }
+  if (typeof DOMException !== 'undefined' && err instanceof DOMException && err.message) {
+    return err.message
+  }
   return String(err)
 }
 

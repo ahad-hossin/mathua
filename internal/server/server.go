@@ -216,18 +216,26 @@ type Server struct {
 	opsHistoryPrev    operationProcessCounters
 	opsHistoryPrevSet bool
 	opsHistoryReplica string
-	analyticsCache    *adminAnalyticsCache
-	authLimiter       *rateLimiter
-	authEmailLimiter  *rateLimiter
-	anonReportLimiter *rateLimiter
-	cspLimiter        *rateLimiter
-	aiLimiter         *rateLimiter
-	mcpLimiter        *rateLimiter
-	writeLimiter      *rateLimiter
-	shareLimiter      *rateLimiter
-	slowConcurrency   *userConcurrencyGuard
-	cache             cache.Store
-	loadtestMode      bool
+	wrappedMatMu      sync.Mutex
+	wrappedMatRuns    map[int]*wrappedMaterializationRun
+	wrappedNotifMu    sync.Mutex
+	wrappedNotifRuns  map[int]*wrappedNotificationRun
+	// wrappedMatSyncWait bounds how long Wrapped freeze, publish and video
+	// batch handlers wait for bulk snapshot materialization before returning
+	// while workers finish in the background. Zero defaults to 8 seconds.
+	wrappedMatSyncWait time.Duration
+	analyticsCache     *adminAnalyticsCache
+	authLimiter        *rateLimiter
+	authEmailLimiter   *rateLimiter
+	anonReportLimiter  *rateLimiter
+	cspLimiter         *rateLimiter
+	aiLimiter          *rateLimiter
+	mcpLimiter         *rateLimiter
+	writeLimiter       *rateLimiter
+	shareLimiter       *rateLimiter
+	slowConcurrency    *userConcurrencyGuard
+	cache              cache.Store
+	loadtestMode       bool
 	// meter and quota are optional. Without them every route keeps working;
 	// metering is an observer, not a dependency of the learning loop.
 	meter          *metering.Meter
@@ -1244,6 +1252,7 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("/api/admin/wrapped", s.logRequest(cors(s.requirePermission(admin.UsersRead, s.handleAdminWrapped))))
 	mux.HandleFunc("/api/admin/wrapped/freeze", s.logRequest(cors(s.writeLimiter.writeMiddleware(s.requirePermission(admin.ContentManage, s.handleAdminWrappedFreeze)))))
 	mux.HandleFunc("/api/admin/wrapped/publish", s.logRequest(cors(s.writeLimiter.writeMiddleware(s.requirePermission(admin.ContentManage, s.handleAdminWrappedPublish)))))
+	mux.HandleFunc("/api/admin/wrapped/notify", s.logRequest(cors(s.writeLimiter.writeMiddleware(s.requirePermission(admin.ContentManage, s.handleAdminWrappedNotify)))))
 	mux.HandleFunc("/api/admin/wrapped/preview", s.logRequest(cors(s.requirePermission(admin.UsersRead, s.handleAdminWrappedPreview))))
 	mux.HandleFunc("/api/admin/wrapped/regenerate", s.logRequest(cors(s.writeLimiter.writeMiddleware(s.requirePermission(admin.ContentManage, s.handleAdminWrappedRegenerate)))))
 	mux.HandleFunc("/api/admin/wrapped/titles/revoke", s.logRequest(cors(s.writeLimiter.writeMiddleware(s.requirePermission(admin.ContentManage, s.handleAdminWrappedTitleRevoke)))))

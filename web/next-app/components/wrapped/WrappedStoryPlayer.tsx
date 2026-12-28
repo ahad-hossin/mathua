@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
 import LeagueAvatar from '../LeagueAvatar'
 import { ChevronLeft, ChevronRight, Pause, Play, RotateCcw } from '../icons'
 import { domainLabel } from '../../lib/graphDomains'
@@ -116,6 +116,9 @@ interface WrappedStoryPlayerProps {
 }
 
 const SLIDE_DURATION_MS = 5200
+const HOLD_TO_PAUSE_MS = 260
+const TAP_MOVE_TOLERANCE_PX = 10
+const SWIPE_DISTANCE_PX = 44
 const FOCUS_RING =
   'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-mathua-blue'
 
@@ -148,7 +151,7 @@ export default function WrappedStoryPlayer({
       heroValue: `Your ${payload.year}`,
       heroUnit: 'in review',
       detail: `Take a moment to look back at everything you worked through in ${payload.year}. Turn sound on if you want the soundtrack, then step through your highlights.`,
-      subDetail: 'Swipe or tap Next to move at your own pace.',
+      subDetail: 'Tap the sides to move between slides, or hold to pause.',
       showAvatar: true,
       isWelcome: true,
     })
@@ -303,10 +306,20 @@ export default function WrappedStoryPlayer({
 
   const [idx, setIdx] = useState(0)
   const [paused, setPaused] = useState(false)
+  const [holding, setHolding] = useState(false)
   const [progress, setProgress] = useState(0)
   const [beatTwo, setBeatTwo] = useState(false)
   const [reducedMotion, setReducedMotion] = useState(false)
-  const touchStartX = useRef<number | null>(null)
+  const progressRef = useRef(0)
+  const lastIdxRef = useRef(0)
+  const holdRef = useRef<{
+    pointerId: number
+    startX: number
+    startY: number
+    holdTimer: ReturnType<typeof setTimeout> | null
+    holdTriggered: boolean
+    moved: boolean
+  } | null>(null)
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
@@ -340,16 +353,25 @@ export default function WrappedStoryPlayer({
     return () => clearTimeout(t)
   }, [idx, reducedMotion])
 
-  // Auto-advance progress timer (hold calmly on the welcome slide until the user starts)
+  // Auto-advance progress timer (hold calmly on the welcome slide until the user starts).
+  // Progress is preserved across Pause and press-and-hold.
   useEffect(() => {
-    if (paused || active?.isWelcome) {
-      setProgress(active?.isWelcome ? 100 : 0)
+    if (lastIdxRef.current !== idx) {
+      lastIdxRef.current = idx
+      progressRef.current = 0
+      setProgress(0)
+    }
+    if (active?.isWelcome) {
+      progressRef.current = 100
+      setProgress(100)
       return
     }
-    setProgress(0)
+    if (paused || holding) return
     const start = Date.now()
+    const startPct = progressRef.current
     const tick = setInterval(() => {
-      const pct = Math.min(100, ((Date.now() - start) / SLIDE_DURATION_MS) * 100)
+      const pct = Math.min(100, startPct + ((Date.now() - start) / SLIDE_DURATION_MS) * 100)
+      progressRef.current = pct
       setProgress(pct)
       if (pct >= 100) {
         clearInterval(tick)
@@ -361,7 +383,13 @@ export default function WrappedStoryPlayer({
       }
     }, 50)
     return () => clearInterval(tick)
-  }, [idx, paused, active?.isWelcome, slides.length, onFinishToCards])
+  }, [idx, paused, holding, active?.isWelcome, slides.length, onFinishToCards])
+
+  useEffect(() => () => {
+    const activeHold = holdRef.current
+    if (activeHold?.holdTimer) clearTimeout(activeHold.holdTimer)
+    holdRef.current = null
+  }, [])
 
   // Keyboard navigation inside Play Story
   useEffect(() => {
@@ -380,6 +408,90 @@ export default function WrappedStoryPlayer({
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [idx, slides.length, onFinishToCards])
+
+  const isInteractiveTarget = (target: EventTarget | null) =>
+    target instanceof Element &&
+    Boolean(target.closest('button, a, input, textarea, select, label, [role="button"], [role="tab"]'))
+
+  const clearHoldTimer = (state: NonNullable<typeof holdRef.current>) => {
+    if (state.holdTimer) {
+      clearTimeout(state.holdTimer)
+      state.holdTimer = null
+    }
+  }
+
+  const goNext = () => {
+    if (idx < slides.length - 1) setIdx((i) => Math.min(slides.length - 1, i + 1))
+    else onFinishToCards()
+  }
+  const goPrev = () => setIdx((i) => Math.max(0, i - 1))
+
+  const handleCardPointerDown = (e: ReactPointerEvent<HTMLElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return
+    if (isInteractiveTarget(e.target)) return
+    const state: NonNullable<typeof holdRef.current> = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      holdTimer: null,
+      holdTriggered: false,
+      moved: false,
+    }
+    state.holdTimer = setTimeout(() => {
+      if (!state.moved) {
+        state.holdTriggered = true
+        setHolding(true)
+      }
+    }, HOLD_TO_PAUSE_MS)
+    holdRef.current = state
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId)
+    } catch {
+      /* pointer capture is best-effort */
+    }
+  }
+
+  const handleCardPointerMove = (e: ReactPointerEvent<HTMLElement>) => {
+    const state = holdRef.current
+    if (!state || state.pointerId !== e.pointerId) return
+    if (Math.hypot(e.clientX - state.startX, e.clientY - state.startY) > TAP_MOVE_TOLERANCE_PX) {
+      state.moved = true
+      if (!state.holdTriggered) clearHoldTimer(state)
+    }
+  }
+
+  const handleCardPointerUp = (e: ReactPointerEvent<HTMLElement>) => {
+    const state = holdRef.current
+    if (!state || state.pointerId !== e.pointerId) return
+    clearHoldTimer(state)
+    holdRef.current = null
+    if (state.holdTriggered) {
+      setHolding(false)
+      return
+    }
+    const dx = e.clientX - state.startX
+    const dy = e.clientY - state.startY
+    const distance = Math.hypot(dx, dy)
+    if (distance > TAP_MOVE_TOLERANCE_PX && Math.abs(dx) >= SWIPE_DISTANCE_PX && Math.abs(dx) > Math.abs(dy)) {
+      if (dx < 0) goNext()
+      else goPrev()
+      return
+    }
+    if (state.moved) return
+    const rect = e.currentTarget.getBoundingClientRect()
+    if (rect.width <= 0) return
+    const relativeX = e.clientX - rect.left
+    if (relativeX < rect.width / 2) goPrev()
+    else goNext()
+  }
+
+  const handleCardPointerCancel = (e: ReactPointerEvent<HTMLElement>) => {
+    const state = holdRef.current
+    if (!state || state.pointerId !== e.pointerId) return
+    clearHoldTimer(state)
+    if (state.holdTriggered) setHolding(false)
+    holdRef.current = null
+  }
 
   if (!active) return null
 
@@ -421,27 +533,7 @@ export default function WrappedStoryPlayer({
       </div>
 
       {/* Centered story theater with swipe on mobile */}
-      <div
-        className="flex items-center justify-center gap-3 sm:gap-5"
-        onTouchStart={(e) => {
-          touchStartX.current = e.touches[0]?.clientX ?? null
-        }}
-        onTouchEnd={(e) => {
-          const startX = touchStartX.current
-          touchStartX.current = null
-          if (startX === null) return
-          const endX = e.changedTouches[0]?.clientX ?? startX
-          const dx = endX - startX
-          if (Math.abs(dx) >= 44) {
-            if (dx < 0) {
-              if (idx < slides.length - 1) setIdx((i) => i + 1)
-              else onFinishToCards()
-            } else {
-              setIdx((i) => Math.max(0, i - 1))
-            }
-          }
-        }}
-      >
+      <div className="flex items-center justify-center gap-3 sm:gap-5">
         <button
           type="button"
           onClick={() => setIdx((i) => Math.max(0, i - 1))}
@@ -455,7 +547,12 @@ export default function WrappedStoryPlayer({
         <article
           key={active.id}
           className="relative flex min-h-[540px] w-full max-w-[500px] flex-col overflow-hidden border p-5 sm:min-h-[580px] sm:p-8"
-          style={{ backgroundColor: look.bg, borderColor: look.rule, color: look.ink }}
+          style={{ backgroundColor: look.bg, borderColor: look.rule, color: look.ink, touchAction: 'pan-y', userSelect: 'none' }}
+          onPointerDown={handleCardPointerDown}
+          onPointerMove={handleCardPointerMove}
+          onPointerUp={handleCardPointerUp}
+          onPointerCancel={handleCardPointerCancel}
+          onLostPointerCapture={handleCardPointerCancel}
         >
           <div className="flex items-center justify-between gap-3">
             <span className="font-mono text-xs font-bold" style={{ color: look.ink }}>

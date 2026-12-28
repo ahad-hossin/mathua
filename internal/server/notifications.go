@@ -134,9 +134,10 @@ func (s *Server) handleNotifications(w http.ResponseWriter, r *http.Request) {
 	kind := strings.TrimSpace(r.URL.Query().Get("kind"))
 	switch kind {
 	case "", notifications.ReviewKind, notifications.StudyKind,
-		notifications.MilestoneKind, notifications.InactivityKind:
+		notifications.MilestoneKind, notifications.InactivityKind,
+		notifications.WrappedKind, directNotifKind:
 	default:
-		writeError(w, "kind must be review, study, milestone or inactivity", http.StatusBadRequest)
+		writeError(w, "kind must be review, study, milestone, inactivity, wrapped or direct_message", http.StatusBadRequest)
 		return
 	}
 	beforeCreatedAt, beforeID, err := parseNotificationCursor(r.URL.Query().Get("cursor"))

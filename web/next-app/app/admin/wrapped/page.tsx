@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import AdminShell from '@/components/admin/AdminShell'
 import { Close } from '@/components/icons'
@@ -12,6 +12,7 @@ import { getErrorMessage } from '@/lib/api'
 import {
   freezeAdminWrapped,
   getAdminWrapped,
+  notifyAdminWrapped,
   previewAdminWrapped,
   publishAdminWrapped,
   recordAdminLeaderboardCorrection,
@@ -85,17 +86,27 @@ export default function AdminWrappedPage() {
   const [corrValue, setCorrValue] = useState('')
   const [corrReason, setCorrReason] = useState('')
 
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
   const load = useCallback(async (targetYear: number) => {
     setLoading(true)
     setError('')
     try {
       const data = await getAdminWrapped(targetYear)
+      if (!mountedRef.current) return
       setOverview(data)
     } catch (e) {
+      if (!mountedRef.current) return
       setError(getErrorMessage(e))
       setOverview(null)
     } finally {
-      setLoading(false)
+      if (mountedRef.current) setLoading(false)
     }
   }, [])
 
@@ -103,23 +114,45 @@ export default function AdminWrappedPage() {
     if (!meLoading) void load(year)
   }, [load, meLoading, year])
 
+  const refreshOverview = useCallback(async (targetYear: number) => {
+    try {
+      const data = await getAdminWrapped(targetYear)
+      if (!mountedRef.current) return
+      setOverview(data)
+    } catch {
+      // Keep the last known overview; the action error stays visible.
+    }
+  }, [])
+
   const loadVideos = useCallback(async (targetYear: number, filmVersion: number) => {
     setVideoLoading(true)
     setVideoError('')
     try {
       const res = await getAdminWrappedVideos(targetYear, filmVersion, 100)
+      if (!mountedRef.current) return
       setVideoCoverage(res)
     } catch (e) {
+      if (!mountedRef.current) return
       setVideoError(getErrorMessage(e))
       setVideoCoverage(null)
     } finally {
-      setVideoLoading(false)
+      if (mountedRef.current) setVideoLoading(false)
     }
   }, [])
 
   useEffect(() => {
     if (!meLoading) void loadVideos(year, 1)
   }, [loadVideos, meLoading, year])
+
+  const backgroundRunning =
+    Boolean(overview?.materialization?.running) || Boolean(overview?.notification_broadcast?.running)
+  useEffect(() => {
+    if (!backgroundRunning) return
+    const timer = window.setInterval(() => {
+      void refreshOverview(year)
+    }, 3000)
+    return () => window.clearInterval(timer)
+  }, [backgroundRunning, refreshOverview, year])
 
   const handleRenderVideo = async (event: { preventDefault: () => void }) => {
     event.preventDefault()
@@ -166,6 +199,7 @@ export default function AdminWrappedPage() {
       await loadVideos(year, filmVersion)
     } catch (e) {
       setVideoError(getErrorMessage(e))
+      void loadVideos(year, filmVersion)
     } finally {
       setVideoActionBusy(null)
     }
@@ -205,12 +239,19 @@ export default function AdminWrappedPage() {
     try {
       const res = await freezeAdminWrapped(year, refreeze)
       setConfirmRefreeze(false)
+      const matNote = res.materialization
+        ? res.materialization.in_progress
+          ? ` Materializing snapshots in the background (${res.materialization.processed ?? res.materialization.materialized}/${res.materialization.candidates} processed).`
+          : ` Materialized ${res.materialization.materialized} snapshot(s) across ${res.materialization.candidates} active learner(s).`
+        : ''
       setStatusMessage(
-        `Frozen ${year} at v${res.campaign.calculation_version}: ${res.ranked_learners} ranked learners, ${res.eligible_learners} eligible and ${res.annual_titles_awarded} annual title(s) awarded.${res.materialization ? ` Materialized ${res.materialization.materialized} snapshot(s) across ${res.materialization.candidates} active learner(s).` : ''}`
+        `Frozen ${year} at v${res.campaign.calculation_version}: ${res.ranked_learners} ranked learners, ${res.eligible_learners} eligible and ${res.annual_titles_awarded} annual title(s) awarded.${matNote}`
       )
       await load(year)
     } catch (e) {
       setError(getErrorMessage(e))
+      // Freeze may finish server-side even if the browser request fails; reflect it.
+      void refreshOverview(year)
     } finally {
       setBusyAction(null)
     }
@@ -222,15 +263,52 @@ export default function AdminWrappedPage() {
     setStatusMessage('')
     try {
       const nextPublished = !isPublished
-      await publishAdminWrapped(year, nextPublished)
+      const res = await publishAdminWrapped(year, nextPublished)
+      const matNote =
+        nextPublished && res.materialization?.in_progress
+          ? ` Remaining snapshots are materializing in the background (${res.materialization.processed ?? res.materialization.materialized}/${res.materialization.candidates} processed).`
+          : ''
+      const notifNote =
+        nextPublished && res.notification_broadcast
+          ? res.notification_broadcast.in_progress
+            ? ` Notifying learners in the background (${res.notification_broadcast.processed ?? 0}/${res.notification_broadcast.candidates} processed).`
+            : ` Notified ${res.notification_broadcast.notified} learner(s) (${res.notification_broadcast.email_queued} email, ${res.notification_broadcast.push_queued} push queued).`
+          : ''
       setStatusMessage(
         nextPublished
-          ? `Mathua Wrapped ${year} is now published for learners.`
+          ? `Mathua Wrapped ${year} is now published for learners.${matNote}${notifNote}`
           : `Mathua Wrapped ${year} was unpublished and returned to draft state.`
       )
       await load(year)
     } catch (e) {
       setError(getErrorMessage(e))
+      void refreshOverview(year)
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleNotifyLearners = async () => {
+    setBusyAction('notify')
+    setError('')
+    setStatusMessage('')
+    try {
+      const res = await notifyAdminWrapped(year)
+      const b = res.notification_broadcast
+      const annNote = b.announcement_created
+        ? ' Site announcement posted.'
+        : b.announcement_exists
+          ? ' Site announcement already live.'
+          : ''
+      setStatusMessage(
+        b.in_progress
+          ? `Notifying learners about ${year} Wrapped in the background (${b.processed ?? 0}/${b.candidates} processed).${annNote}`
+          : `Wrapped ${year} notification pass finished: ${b.notified} notified (${b.in_app_sent} in-app, ${b.email_queued} email queued, ${b.push_queued} push queued, ${b.skipped_already_sent} already notified).${annNote}`
+      )
+      await load(year)
+    } catch (e) {
+      setError(getErrorMessage(e))
+      void refreshOverview(year)
     } finally {
       setBusyAction(null)
     }
@@ -525,6 +603,22 @@ export default function AdminWrappedPage() {
                       {isPublished ? (isFeaturedInNav ? ' · Featured in sidebar' : ' · Off-season (archived on /profile)') : ''}
                     </p>
                   )}
+                  {overview.materialization?.running && (
+                    <p role="status" className="mt-2 border border-mathua-blue bg-mathua-bg px-2.5 py-1.5 font-mono text-[11px] text-mathua-blue break-words">
+                      Materializing v{overview.materialization.calculation_version ?? campaign?.calculation_version ?? 1} snapshots in background:{' '}
+                      {overview.materialization.processed ?? 0} / {overview.materialization.candidates} processed (
+                      {overview.materialization.materialized} updated, {overview.materialization.skipped_current} current,{' '}
+                      {overview.materialization.failed} failed)
+                    </p>
+                  )}
+                  {overview.notification_broadcast?.running && (
+                    <p role="status" className="mt-2 border border-mathua-green bg-mathua-bg px-2.5 py-1.5 font-mono text-[11px] text-mathua-green break-words">
+                      Notifying learners in background:{' '}
+                      {overview.notification_broadcast.processed ?? 0} / {overview.notification_broadcast.candidates} processed (
+                      {overview.notification_broadcast.notified} notified, {overview.notification_broadcast.email_queued} email,{' '}
+                      {overview.notification_broadcast.push_queued} push)
+                    </p>
+                  )}
                 </div>
 
                 {canManage ? (
@@ -586,18 +680,28 @@ export default function AdminWrappedPage() {
                     </button>
 
                     {isPublished && (
-                      <button
-                        type="button"
-                        onClick={() => void handleToggleFeaturedInNav()}
-                        disabled={busyAction !== null}
-                        className="border border-mathua-border px-3.5 min-h-[44px] sm:min-h-[40px] font-mono text-xs text-mathua-secondary hover:border-mathua-blue hover:text-mathua-blue disabled:opacity-40"
-                      >
-                        {busyAction === 'feature'
-                          ? 'Saving...'
-                          : isFeaturedInNav
-                            ? 'Archive to /profile only'
-                            : 'Feature in sidebar'}
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleNotifyLearners()}
+                          disabled={busyAction !== null}
+                          className="border border-mathua-blue bg-mathua-blue px-3.5 min-h-[44px] sm:min-h-[40px] font-mono text-xs text-white disabled:opacity-50"
+                        >
+                          {busyAction === 'notify' ? 'Notifying...' : 'Notify learners'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleFeaturedInNav()}
+                          disabled={busyAction !== null}
+                          className="border border-mathua-border px-3.5 min-h-[44px] sm:min-h-[40px] font-mono text-xs text-mathua-secondary hover:border-mathua-blue hover:text-mathua-blue disabled:opacity-40"
+                        >
+                          {busyAction === 'feature'
+                            ? 'Saving...'
+                            : isFeaturedInNav
+                              ? 'Archive to /profile only'
+                              : 'Feature in sidebar'}
+                        </button>
+                      </>
                     )}
                   </div>
                 ) : (

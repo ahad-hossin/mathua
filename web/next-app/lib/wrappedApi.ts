@@ -468,6 +468,8 @@ export interface AdminWrappedOverview {
   campaigns: WrappedCampaignMeta[]
   coverage: AdminWrappedCoverage
   cohort: AdminWrappedCohortSummary | null
+  materialization?: AdminWrappedMaterializationResult | null
+  notification_broadcast?: AdminWrappedNotificationResult | null
   leaderboard_history: {
     started_at: string
     records: AdminLeaderboardRecord[]
@@ -552,11 +554,36 @@ export async function getAdminWrapped(year = 2026): Promise<AdminWrappedOverview
 }
 
 export interface AdminWrappedMaterializationResult {
+  year?: number
+  calculation_version?: number
+  running?: boolean
+  in_progress?: boolean
   candidates: number
+  processed?: number
   materialized: number
   skipped_current: number
   skipped_ineligible: number
   failed: number
+  started_at?: string
+  finished_at?: string
+}
+
+export interface AdminWrappedNotificationResult {
+  year?: number
+  running?: boolean
+  in_progress?: boolean
+  candidates: number
+  processed?: number
+  notified: number
+  in_app_sent: number
+  email_queued: number
+  push_queued: number
+  skipped_already_sent: number
+  failed: number
+  announcement_created: boolean
+  announcement_exists: boolean
+  started_at?: string
+  finished_at?: string
 }
 
 export async function freezeAdminWrapped(year: number, refreeze = false): Promise<{
@@ -570,6 +597,8 @@ export async function freezeAdminWrapped(year: number, refreeze = false): Promis
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ year, refreeze }),
+    // Freezing materializes snapshots for every active learner before it returns.
+    timeoutMs: 5 * 60 * 1000,
   })
   if (!res.ok) throw await readAPIError(res, 'Could not freeze Wrapped campaign')
   return (await res.json()) as {
@@ -585,7 +614,11 @@ export async function publishAdminWrapped(
   year: number,
   published?: boolean,
   featuredInNav?: boolean,
-): Promise<{ campaign: WrappedCampaignMeta }> {
+): Promise<{
+  campaign: WrappedCampaignMeta
+  materialization?: AdminWrappedMaterializationResult
+  notification_broadcast?: AdminWrappedNotificationResult | null
+}> {
   const body: { year: number; published?: boolean; featured_in_nav?: boolean } = { year }
   if (published !== undefined) body.published = published
   if (featuredInNav !== undefined) body.featured_in_nav = featuredInNav
@@ -593,9 +626,32 @@ export async function publishAdminWrapped(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    // Publishing repairs missing snapshots before it returns.
+    timeoutMs: 5 * 60 * 1000,
   })
   if (!res.ok) throw await readAPIError(res, 'Could not update publication status')
-  return (await res.json()) as { campaign: WrappedCampaignMeta }
+  return (await res.json()) as {
+    campaign: WrappedCampaignMeta
+    materialization?: AdminWrappedMaterializationResult
+    notification_broadcast?: AdminWrappedNotificationResult | null
+  }
+}
+
+export async function notifyAdminWrapped(year: number): Promise<{
+  year: number
+  notification_broadcast: AdminWrappedNotificationResult
+}> {
+  const res = await authedFetch(`${API_BASE}/api/admin/wrapped/notify`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ year }),
+    timeoutMs: 60 * 1000,
+  })
+  if (!res.ok) throw await readAPIError(res, 'Could not notify learners about Wrapped')
+  return (await res.json()) as {
+    year: number
+    notification_broadcast: AdminWrappedNotificationResult
+  }
 }
 
 export async function previewAdminWrapped(year: number, query: string): Promise<{
@@ -638,6 +694,7 @@ export async function regenerateAdminWrapped(params: {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
+    timeoutMs: 2 * 60 * 1000,
   })
   if (!res.ok) throw await readAPIError(res, 'Could not regenerate learner snapshot')
   return (await res.json()) as {
@@ -794,6 +851,8 @@ export async function batchRenderAdminWrappedVideos(params: {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
+    // Batch rendering materializes missing snapshots before queueing films.
+    timeoutMs: 5 * 60 * 1000,
   })
   if (!res.ok) throw await readAPIError(res, 'Could not queue Wrapped film batch')
   return (await res.json()) as AdminWrappedVideoBatchResult

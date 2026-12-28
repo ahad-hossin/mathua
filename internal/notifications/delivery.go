@@ -417,6 +417,8 @@ func defaultSubject(kind string) string {
 		return "Mathua milestone"
 	case InactivityKind:
 		return "Mathua is still here"
+	case WrappedKind:
+		return "Your Mathua Wrapped is ready"
 	default:
 		return "Mathua notification"
 	}

@@ -444,3 +444,257 @@ func TestWrappedEndpoints_EndToEndAdminLearnerGuestAndShare(t *testing.T) {
 		t.Fatalf("expected wrapped snapshot to be deleted on DeleteAccount, still found %+v", afterDel)
 	}
 }
+
+func TestAdminWrappedFreeze_AsyncBackgroundMaterializationAndDedup(t *testing.T) {
+	srv, mux, store, authSvc := setupWrappedTestServer(t)
+
+	adminTok, adminUser, err := authSvc.Signup("Emmy Noether", "emmy_async", "Password123!")
+	if err != nil {
+		t.Fatalf("signup admin: %v", err)
+	}
+	if _, err := store.SetRoleAudited("cli", adminUser.ID, storage.RoleOwner); err != nil {
+		t.Fatalf("promote admin: %v", err)
+	}
+
+	now := time.Now().UTC()
+	for i := 0; i < 6; i++ {
+		name := "Learner " + string(rune('A'+i))
+		uname := "async_learner_" + string(rune('a'+i))
+		_, u, err := authSvc.Signup(name, uname, "Password123!")
+		if err != nil {
+			t.Fatalf("signup %s: %v", uname, err)
+		}
+		sess, err := store.CreateSession(u.ID)
+		if err != nil {
+			t.Fatalf("create session: %v", err)
+		}
+		if _, err := store.RecordAttempt(storage.AttemptEntry{
+			SessionID: sess.ID, StudentID: u.ID, ConceptID: "arith.add",
+			Answer: "2", Expected: "2", Correct: true, ElapsedSeconds: 8,
+			Timestamp: now.Add(-time.Hour), Source: "practice",
+		}); err != nil {
+			t.Fatalf("record attempt: %v", err)
+		}
+	}
+
+	// Force freeze to hand off immediately without waiting for completion so we
+	// test the non-blocking return path used on large production cohorts.
+	srv.wrappedMatSyncWait = time.Nanosecond
+
+	rec := doJSONReq(t, mux, http.MethodPost, "/api/admin/wrapped/freeze", adminTok, map[string]any{"year": 2026})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("freeze status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Wait for the background run to finish before closing the in-memory store.
+	srv.wrappedMatMu.Lock()
+	run := srv.wrappedMatRuns[2026]
+	srv.wrappedMatMu.Unlock()
+	if run == nil {
+		t.Fatal("expected background materialization run to be recorded")
+	}
+	select {
+	case <-run.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("background materialization did not finish in time")
+	}
+
+	// Overview exposes the completed materialization summary.
+	ovRec := doJSONReq(t, mux, http.MethodGet, "/api/admin/wrapped?year=2026", adminTok, nil)
+	if ovRec.Code != http.StatusOK {
+		t.Fatalf("overview status = %d body=%s", ovRec.Code, ovRec.Body.String())
+	}
+	var ov struct {
+		Materialization *wrappedMaterializationResult `json:"materialization"`
+	}
+	if err := json.Unmarshal(ovRec.Body.Bytes(), &ov); err != nil {
+		t.Fatalf("decode overview: %v", err)
+	}
+	if ov.Materialization == nil || ov.Materialization.Running || ov.Materialization.Materialized != 6 || ov.Materialization.Candidates != 6 {
+		t.Fatalf("overview materialization = %+v, want finished 6/6", ov.Materialization)
+	}
+
+	// Publishing now skips all 6 already-current snapshots via ListWrappedSnapshotMeta.
+	srv.wrappedMatSyncWait = 5 * time.Second
+	pub := true
+	pubRec := doJSONReq(t, mux, http.MethodPost, "/api/admin/wrapped/publish", adminTok, map[string]any{
+		"year": 2026, "published": &pub,
+	})
+	if pubRec.Code != http.StatusOK {
+		t.Fatalf("publish status = %d body=%s", pubRec.Code, pubRec.Body.String())
+	}
+	var pubOut struct {
+		Materialization wrappedMaterializationResult `json:"materialization"`
+	}
+	if err := json.Unmarshal(pubRec.Body.Bytes(), &pubOut); err != nil {
+		t.Fatalf("decode publish: %v", err)
+	}
+	if pubOut.Materialization.SkippedCurrent != 6 || pubOut.Materialization.Materialized != 0 || pubOut.Materialization.Running {
+		t.Fatalf("publish materialization = %+v, want 6 skipped_current and 0 materialized", pubOut.Materialization)
+	}
+
+	// Verify ListWrappedSnapshotMeta detects an adopted guest so publish
+	// refreshes it without N+1 lookups, while leaving current rows skipped.
+	guest, err := store.ClaimGuestStudent("guest_meta_adopt_1", "Guest Meta")
+	if err != nil {
+		t.Fatalf("claim guest: %v", err)
+	}
+	gSess, err := store.CreateSession(guest.ID)
+	if err != nil {
+		t.Fatalf("create guest session: %v", err)
+	}
+	if _, err := store.RecordAttempt(storage.AttemptEntry{
+		SessionID: gSess.ID, StudentID: guest.ID, ConceptID: "arith.add",
+		Answer: "2", Expected: "2", Correct: true, ElapsedSeconds: 8,
+		Timestamp: now.Add(-time.Hour), Source: "practice",
+	}); err != nil {
+		t.Fatalf("record guest attempt: %v", err)
+	}
+	// First publish materializes the guest snapshot (IsGuest=true).
+	pubRec = doJSONReq(t, mux, http.MethodPost, "/api/admin/wrapped/publish", adminTok, map[string]any{
+		"year": 2026, "published": &pub,
+	})
+	if pubRec.Code != http.StatusOK {
+		t.Fatalf("publish with guest status = %d body=%s", pubRec.Code, pubRec.Body.String())
+	}
+	metaBefore, err := store.ListWrappedSnapshotMeta(2026)
+	if err != nil {
+		t.Fatalf("ListWrappedSnapshotMeta before adopt: %v", err)
+	}
+	if gm := metaBefore[guest.ID]; !gm.IsGuest || gm.IsRegistered {
+		t.Fatalf("guest meta before adopt = %+v, want IsGuest=true IsRegistered=false", gm)
+	}
+
+	// Adopt the guest account; meta should report IsRegistered=true so the next
+	// publish refreshes only that 1 adopted snapshot and skips the other 6.
+	if _, err := store.AdoptGuestAsUser(guest.ID, "Guest Meta", "guest_meta_adopted", "hashed_pw"); err != nil {
+		t.Fatalf("AdoptGuestAsUser: %v", err)
+	}
+	pubRec = doJSONReq(t, mux, http.MethodPost, "/api/admin/wrapped/publish", adminTok, map[string]any{
+		"year": 2026, "published": &pub,
+	})
+	if pubRec.Code != http.StatusOK {
+		t.Fatalf("publish after adopt status = %d body=%s", pubRec.Code, pubRec.Body.String())
+	}
+	pubOut = struct {
+		Materialization wrappedMaterializationResult `json:"materialization"`
+	}{}
+	if err := json.Unmarshal(pubRec.Body.Bytes(), &pubOut); err != nil {
+		t.Fatalf("decode publish after adopt: %v", err)
+	}
+	if pubOut.Materialization.Materialized != 1 || pubOut.Materialization.SkippedCurrent != 6 {
+		t.Fatalf("publish after adopt materialization = %+v, want 1 materialized and 6 skipped_current", pubOut.Materialization)
+	}
+}
+
+func TestAdminWrappedNotify_BroadcastsAnnouncementInAppPushAndDeduplicates(t *testing.T) {
+	_, mux, store, authSvc := setupWrappedTestServer(t)
+
+	adminTok, adminUser, err := authSvc.Signup("Ada Broadcast", "ada_broadcast", "Password123!")
+	if err != nil {
+		t.Fatalf("signup admin: %v", err)
+	}
+	if _, err := store.SetRoleAudited("cli", adminUser.ID, storage.RoleOwner); err != nil {
+		t.Fatalf("promote admin: %v", err)
+	}
+	learnerTok, learner, err := authSvc.Signup("Carl Gauss", "carl_gauss", "Password123!")
+	if err != nil {
+		t.Fatalf("signup learner: %v", err)
+	}
+	// Enable push for learner so push delivery queueing is exercised too.
+	prefs := storage.DefaultNotificationPreferences(learner.ID, time.Now().UTC())
+	prefs.PushEnabled = true
+	if err := store.UpsertNotificationPreferences(&prefs); err != nil {
+		t.Fatalf("upsert prefs: %v", err)
+	}
+
+	now := time.Now().UTC()
+	sess, err := store.CreateSession(learner.ID)
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if _, err := store.RecordAttempt(storage.AttemptEntry{
+		SessionID: sess.ID, StudentID: learner.ID, ConceptID: "arith.add",
+		Answer: "2", Expected: "2", Correct: true, ElapsedSeconds: 8,
+		Timestamp: now.Add(-time.Hour), Source: "practice",
+	}); err != nil {
+		t.Fatalf("record attempt: %v", err)
+	}
+
+	// Notify before publish returns 409 Conflict.
+	if rec := doJSONReq(t, mux, http.MethodPost, "/api/admin/wrapped/notify", adminTok, map[string]any{"year": 2026}); rec.Code != http.StatusConflict {
+		t.Fatalf("notify before publish = %d, want 409", rec.Code)
+	}
+
+	// Freeze then publish automatically broadcasts announcement + notifications.
+	if rec := doJSONReq(t, mux, http.MethodPost, "/api/admin/wrapped/freeze", adminTok, map[string]any{"year": 2026}); rec.Code != http.StatusOK {
+		t.Fatalf("freeze = %d: %s", rec.Code, rec.Body.String())
+	}
+	pub := true
+	pubRec := doJSONReq(t, mux, http.MethodPost, "/api/admin/wrapped/publish", adminTok, map[string]any{
+		"year": 2026, "published": &pub,
+	})
+	if pubRec.Code != http.StatusOK {
+		t.Fatalf("publish = %d: %s", pubRec.Code, pubRec.Body.String())
+	}
+	var pubOut struct {
+		NotificationBroadcast *wrappedNotificationResult `json:"notification_broadcast"`
+	}
+	if err := json.Unmarshal(pubRec.Body.Bytes(), &pubOut); err != nil {
+		t.Fatalf("decode publish: %v", err)
+	}
+	if pubOut.NotificationBroadcast == nil || pubOut.NotificationBroadcast.Notified != 1 || pubOut.NotificationBroadcast.InAppSent != 1 || pubOut.NotificationBroadcast.PushQueued != 1 || !pubOut.NotificationBroadcast.AnnouncementCreated {
+		t.Fatalf("publish notification_broadcast = %+v, want 1 notified, 1 in-app, 1 push queued and announcement created", pubOut.NotificationBroadcast)
+	}
+
+	// Learner sees the wrapped notification via GET /api/notifications?kind=wrapped.
+	notifRec := doJSONReq(t, mux, http.MethodGet, "/api/notifications?kind=wrapped", learnerTok, nil)
+	if notifRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/notifications?kind=wrapped = %d: %s", notifRec.Code, notifRec.Body.String())
+	}
+	var notifRes struct {
+		Notifications []struct {
+			Kind  string `json:"kind"`
+			Title string `json:"title"`
+			Href  string `json:"href"`
+		} `json:"notifications"`
+	}
+	if err := json.Unmarshal(notifRec.Body.Bytes(), &notifRes); err != nil {
+		t.Fatalf("decode notifications: %v", err)
+	}
+	if len(notifRes.Notifications) != 1 || notifRes.Notifications[0].Kind != "wrapped" || notifRes.Notifications[0].Href != "/wrapped?year=2026" {
+		t.Fatalf("learner wrapped notifications = %+v, want 1 wrapped notification", notifRes.Notifications)
+	}
+
+	// Learner also sees the published site announcement.
+	annRec := doJSONReq(t, mux, http.MethodGet, "/api/announcements", learnerTok, nil)
+	if annRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/announcements = %d: %s", annRec.Code, annRec.Body.String())
+	}
+	var annRes struct {
+		Announcements []struct {
+			Title string `json:"title"`
+		} `json:"announcements"`
+	}
+	if err := json.Unmarshal(annRec.Body.Bytes(), &annRes); err != nil {
+		t.Fatalf("decode announcements: %v", err)
+	}
+	if len(annRes.Announcements) != 1 || annRes.Announcements[0].Title != "Your 2026 Mathua Wrapped is ready" {
+		t.Fatalf("learner announcements = %+v, want 1 Wrapped announcement", annRes.Announcements)
+	}
+
+	// Calling POST /api/admin/wrapped/notify again is completely idempotent (0 duplicates).
+	notifyRec := doJSONReq(t, mux, http.MethodPost, "/api/admin/wrapped/notify", adminTok, map[string]any{"year": 2026})
+	if notifyRec.Code != http.StatusOK {
+		t.Fatalf("notify = %d: %s", notifyRec.Code, notifyRec.Body.String())
+	}
+	var notifyOut struct {
+		NotificationBroadcast wrappedNotificationResult `json:"notification_broadcast"`
+	}
+	if err := json.Unmarshal(notifyRec.Body.Bytes(), &notifyOut); err != nil {
+		t.Fatalf("decode notify: %v", err)
+	}
+	if notifyOut.NotificationBroadcast.Notified != 0 || notifyOut.NotificationBroadcast.SkippedAlreadySent != 1 || notifyOut.NotificationBroadcast.AnnouncementCreated || !notifyOut.NotificationBroadcast.AnnouncementExists {
+		t.Fatalf("second notify = %+v, want 0 notified, 1 skipped and existing announcement", notifyOut.NotificationBroadcast)
+	}
+}

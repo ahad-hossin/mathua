@@ -334,7 +334,14 @@ func (s *Server) handleAdminWrappedVideoBatch(w http.ResponseWriter, r *http.Req
 		writeError(w, "background jobs are not enabled", http.StatusServiceUnavailable)
 		return
 	}
-	materialized := s.materializeAllWrappedSnapshots(ws, campaign)
+	materialized := s.startWrappedMaterialization(ws, campaign, s.wrappedMaterializationWait())
+	if materialized.InProgress {
+		writeError(w, fmt.Sprintf(
+			"wrapped snapshots are still materializing in the background (%d/%d processed); wait for completion and try again",
+			materialized.Processed, materialized.Candidates,
+		), http.StatusConflict)
+		return
+	}
 	snapshots, err := ws.ListWrappedSnapshots(year)
 	if err != nil {
 		writeError(w, "could not list wrapped snapshots", http.StatusInternalServerError)

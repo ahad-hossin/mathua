@@ -1,17 +1,22 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/chuma-beep/mathua/internal/admin"
 	"github.com/chuma-beep/mathua/internal/leaderboard"
+	"github.com/chuma-beep/mathua/internal/mailer"
+	"github.com/chuma-beep/mathua/internal/notifications"
 	"github.com/chuma-beep/mathua/internal/storage"
 	"github.com/chuma-beep/mathua/internal/wrapped"
 )
@@ -151,60 +156,620 @@ func (s *Server) loadOrMaterializeWrappedMode(
 	return saved, payload, nil
 }
 
+const defaultWrappedMaterializeWait = 8 * time.Second
+
 type wrappedMaterializationResult struct {
-	Candidates        int `json:"candidates"`
-	Materialized      int `json:"materialized"`
-	SkippedCurrent    int `json:"skipped_current"`
-	SkippedIneligible int `json:"skipped_ineligible"`
-	Failed            int `json:"failed"`
+	Year               int    `json:"year,omitempty"`
+	CalculationVersion int    `json:"calculation_version,omitempty"`
+	Running            bool   `json:"running,omitempty"`
+	InProgress         bool   `json:"in_progress,omitempty"`
+	Candidates         int    `json:"candidates"`
+	Processed          int    `json:"processed,omitempty"`
+	Materialized       int    `json:"materialized"`
+	SkippedCurrent     int    `json:"skipped_current"`
+	SkippedIneligible  int    `json:"skipped_ineligible"`
+	Failed             int    `json:"failed"`
+	StartedAt          string `json:"started_at,omitempty"`
+	FinishedAt         string `json:"finished_at,omitempty"`
 }
 
-// materializeAllWrappedSnapshots creates or refreshes frozen Wrapped snapshots
-// for every learner with verified activity in the frozen window. It is
-// idempotent: snapshots already at the campaign calculation version are left
-// alone, while a refreeze version bump recomputes them in place and preserves
-// share settings. Empty accounts are skipped rather than stored as ineligible.
-func (s *Server) materializeAllWrappedSnapshots(ws storage.WrappedStore, camp *storage.WrappedCampaign) wrappedMaterializationResult {
-	var result wrappedMaterializationResult
-	if camp == nil || camp.FrozenAt.IsZero() {
-		return result
+type wrappedMaterializationRun struct {
+	mu                sync.Mutex
+	year              int
+	version           int
+	running           bool
+	candidates        int
+	processed         int
+	materialized      int
+	skippedCurrent    int
+	skippedIneligible int
+	failed            int
+	startedAt         time.Time
+	finishedAt        time.Time
+	cancel            context.CancelFunc
+	done              chan struct{}
+}
+
+func (r *wrappedMaterializationRun) snapshot() wrappedMaterializationResult {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	res := wrappedMaterializationResult{
+		Year:               r.year,
+		CalculationVersion: r.version,
+		Running:            r.running,
+		InProgress:         r.running,
+		Candidates:         r.candidates,
+		Processed:          r.processed,
+		Materialized:       r.materialized,
+		SkippedCurrent:     r.skippedCurrent,
+		SkippedIneligible:  r.skippedIneligible,
+		Failed:             r.failed,
 	}
+	if !r.startedAt.IsZero() {
+		res.StartedAt = r.startedAt.UTC().Format(time.RFC3339)
+	}
+	if !r.finishedAt.IsZero() {
+		res.FinishedAt = r.finishedAt.UTC().Format(time.RFC3339)
+	}
+	return res
+}
+
+func (s *Server) wrappedMaterializationWait() time.Duration {
+	if s.wrappedMatSyncWait > 0 {
+		return s.wrappedMatSyncWait
+	}
+	return defaultWrappedMaterializeWait
+}
+
+func (s *Server) wrappedMaterializationWorkers() int {
+	if _, isPG := s.repo.(*storage.PostgresStore); isPG {
+		return 8
+	}
+	// Keep SQLite single-writer to avoid SQLITE_BUSY under concurrent upserts.
+	return 1
+}
+
+func (s *Server) wrappedMaterializationSnapshot(year int) *wrappedMaterializationResult {
+	s.wrappedMatMu.Lock()
+	run := s.wrappedMatRuns[year]
+	s.wrappedMatMu.Unlock()
+	if run == nil {
+		return nil
+	}
+	snap := run.snapshot()
+	return &snap
+}
+
+// startWrappedMaterialization ensures a deduplicated background sweep is
+// running for the campaign's current calculation version, waits up to
+// waitBudget for it to finish and returns the current progress snapshot.
+// Small cohorts finish synchronously inside the budget; large cohorts return
+// cleanly before proxy or browser timeouts while workers finish in the
+// background.
+func (s *Server) startWrappedMaterialization(
+	ws storage.WrappedStore,
+	camp *storage.WrappedCampaign,
+	waitBudget time.Duration,
+) wrappedMaterializationResult {
+	if camp == nil || camp.FrozenAt.IsZero() {
+		return wrappedMaterializationResult{}
+	}
+	campCopy := *camp
+
+	var run *wrappedMaterializationRun
+
+	s.wrappedMatMu.Lock()
+	if s.wrappedMatRuns == nil {
+		s.wrappedMatRuns = make(map[int]*wrappedMaterializationRun)
+	}
+	existing := s.wrappedMatRuns[campCopy.Year]
+	if existing != nil {
+		existing.mu.Lock()
+		sameRunning := existing.running && existing.version == campCopy.CalculationVersion
+		olderRunning := existing.running && existing.version < campCopy.CalculationVersion
+		cancelOlder := existing.cancel
+		existing.mu.Unlock()
+		if sameRunning {
+			run = existing
+		} else if olderRunning && cancelOlder != nil {
+			cancelOlder()
+		}
+	}
+	if run == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		run = &wrappedMaterializationRun{
+			year:      campCopy.Year,
+			version:   campCopy.CalculationVersion,
+			running:   true,
+			startedAt: time.Now().UTC(),
+			cancel:    cancel,
+			done:      make(chan struct{}),
+		}
+		s.wrappedMatRuns[campCopy.Year] = run
+		go s.runWrappedMaterialization(ctx, ws, &campCopy, run)
+	}
+	s.wrappedMatMu.Unlock()
+
+	if waitBudget > 0 {
+		timer := time.NewTimer(waitBudget)
+		defer timer.Stop()
+		select {
+		case <-run.done:
+		case <-timer.C:
+		}
+	}
+	return run.snapshot()
+}
+
+// runWrappedMaterialization creates or refreshes frozen Wrapped snapshots for
+// every learner with verified activity in the frozen window. It is idempotent:
+// snapshots already at the campaign calculation version are skipped in one
+// lightweight metadata query, while a refreeze version bump recomputes them in
+// place and preserves share settings. Empty accounts are skipped rather than
+// stored as ineligible.
+func (s *Server) runWrappedMaterialization(
+	ctx context.Context,
+	ws storage.WrappedStore,
+	camp *storage.WrappedCampaign,
+	run *wrappedMaterializationRun,
+) {
+	defer func() {
+		run.mu.Lock()
+		run.running = false
+		run.finishedAt = time.Now().UTC()
+		snap := wrappedMaterializationResult{
+			Year:               run.year,
+			CalculationVersion: run.version,
+			Candidates:         run.candidates,
+			Processed:          run.processed,
+			Materialized:       run.materialized,
+			SkippedCurrent:     run.skippedCurrent,
+			SkippedIneligible:  run.skippedIneligible,
+			Failed:             run.failed,
+		}
+		run.mu.Unlock()
+		log.Printf(
+			"wrapped: materialize %d v%d finished: candidates=%d processed=%d materialized=%d skipped_current=%d skipped_ineligible=%d failed=%d",
+			snap.Year, snap.CalculationVersion, snap.Candidates, snap.Processed,
+			snap.Materialized, snap.SkippedCurrent, snap.SkippedIneligible, snap.Failed,
+		)
+		close(run.done)
+	}()
+
 	ids, err := ws.ListWrappedActivityStudentIDs(camp.WindowStart, camp.WindowEnd)
 	if err != nil {
 		log.Printf("wrapped: list activity learners for %d: %v", camp.Year, err)
-		result.Failed = 1
-		return result
+		run.mu.Lock()
+		run.failed = 1
+		run.mu.Unlock()
+		return
 	}
-	result.Candidates = len(ids)
+	existingMeta, err := ws.ListWrappedSnapshotMeta(camp.Year)
+	if err != nil {
+		log.Printf("wrapped: list snapshot meta for %d: %v", camp.Year, err)
+		existingMeta = nil
+	}
+
+	run.mu.Lock()
+	run.candidates = len(ids)
+	run.mu.Unlock()
+
+	// Partition pending learners so registered accounts materialize before
+	// anonymous guests without issuing per-learner registration lookups.
+	pendingRegistered := make([]string, 0, len(ids))
+	pendingGuests := make([]string, 0)
+	skippedCurrent := 0
 	for _, studentID := range ids {
-		existing, err := ws.GetWrappedSnapshot(camp.Year, studentID)
-		if err != nil {
-			log.Printf("wrapped: snapshot lookup before materialize (%d, %s): %v", camp.Year, studentID, err)
-			result.Failed++
-			continue
+		if ctx.Err() != nil {
+			return
 		}
-		adoptedUpgrade := existing != nil && existing.IsGuest && s.registeredAccount(studentID)
-		if existing != nil && existing.CalculationVersion >= camp.CalculationVersion && !adoptedUpgrade {
-			result.SkippedCurrent++
-			continue
-		}
-		snap, payload, err := s.loadOrMaterializeWrappedMode(ws, camp, studentID, false, true)
-		if err != nil {
-			log.Printf("wrapped: bulk materialize (%d, %s): %v", camp.Year, studentID, err)
-			result.Failed++
-			continue
-		}
-		if snap == nil {
-			if payload.Eligibility == wrapped.EligibilityIneligible {
-				result.SkippedIneligible++
-			} else {
-				result.Failed++
+		meta, hasMeta := existingMeta[studentID]
+		if hasMeta && meta.CalculationVersion >= camp.CalculationVersion {
+			if !(meta.IsGuest && meta.IsRegistered) {
+				skippedCurrent++
+				continue
 			}
-			continue
 		}
-		result.Materialized++
+		isGuestCandidate := strings.HasPrefix(studentID, "guest_") && (!hasMeta || !meta.IsRegistered)
+		if isGuestCandidate {
+			pendingGuests = append(pendingGuests, studentID)
+		} else {
+			pendingRegistered = append(pendingRegistered, studentID)
+		}
 	}
-	return result
+	pending := append(pendingRegistered, pendingGuests...)
+	if skippedCurrent > 0 {
+		run.mu.Lock()
+		run.skippedCurrent += skippedCurrent
+		run.processed += skippedCurrent
+		run.mu.Unlock()
+	}
+	if len(pending) == 0 {
+		return
+	}
+
+	workers := s.wrappedMaterializationWorkers()
+	if workers > len(pending) {
+		workers = len(pending)
+	}
+	jobs := make(chan string, workers*2)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for studentID := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				// Force recompute skips a redundant GetWrappedSnapshot read;
+				// SaveWrappedSnapshot preserves existing share settings.
+				snap, payload, err := s.loadOrMaterializeWrappedMode(ws, camp, studentID, true, true)
+				run.mu.Lock()
+				run.processed++
+				if err != nil {
+					log.Printf("wrapped: bulk materialize (%d, %s): %v", camp.Year, studentID, err)
+					run.failed++
+				} else if snap == nil {
+					if payload.Eligibility == wrapped.EligibilityIneligible {
+						run.skippedIneligible++
+					} else {
+						run.failed++
+					}
+				} else {
+					run.materialized++
+				}
+				run.mu.Unlock()
+			}
+		}()
+	}
+
+enqueueLoop:
+	for _, studentID := range pending {
+		select {
+		case <-ctx.Done():
+			break enqueueLoop
+		case jobs <- studentID:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+}
+
+type wrappedNotificationResult struct {
+	Year                int    `json:"year,omitempty"`
+	Running             bool   `json:"running,omitempty"`
+	InProgress          bool   `json:"in_progress,omitempty"`
+	Candidates          int    `json:"candidates"`
+	Processed           int    `json:"processed,omitempty"`
+	Notified            int    `json:"notified"`
+	InAppSent           int    `json:"in_app_sent"`
+	EmailQueued         int    `json:"email_queued"`
+	PushQueued          int    `json:"push_queued"`
+	SkippedAlreadySent  int    `json:"skipped_already_sent"`
+	Failed              int    `json:"failed"`
+	AnnouncementCreated bool   `json:"announcement_created"`
+	AnnouncementExists  bool   `json:"announcement_exists"`
+	StartedAt           string `json:"started_at,omitempty"`
+	FinishedAt          string `json:"finished_at,omitempty"`
+}
+
+type wrappedNotificationRun struct {
+	mu                  sync.Mutex
+	year                int
+	running             bool
+	candidates          int
+	processed           int
+	notified            int
+	inAppSent           int
+	emailQueued         int
+	pushQueued          int
+	skippedAlreadySent  int
+	failed              int
+	announcementCreated bool
+	announcementExists  bool
+	startedAt           time.Time
+	finishedAt          time.Time
+	done                chan struct{}
+}
+
+func (r *wrappedNotificationRun) snapshot() wrappedNotificationResult {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	res := wrappedNotificationResult{
+		Year:                r.year,
+		Running:             r.running,
+		InProgress:          r.running,
+		Candidates:          r.candidates,
+		Processed:           r.processed,
+		Notified:            r.notified,
+		InAppSent:           r.inAppSent,
+		EmailQueued:         r.emailQueued,
+		PushQueued:          r.pushQueued,
+		SkippedAlreadySent:  r.skippedAlreadySent,
+		Failed:              r.failed,
+		AnnouncementCreated: r.announcementCreated,
+		AnnouncementExists:  r.announcementExists,
+	}
+	if !r.startedAt.IsZero() {
+		res.StartedAt = r.startedAt.UTC().Format(time.RFC3339)
+	}
+	if !r.finishedAt.IsZero() {
+		res.FinishedAt = r.finishedAt.UTC().Format(time.RFC3339)
+	}
+	return res
+}
+
+func (s *Server) wrappedNotificationSnapshot(year int) *wrappedNotificationResult {
+	s.wrappedNotifMu.Lock()
+	run := s.wrappedNotifRuns[year]
+	s.wrappedNotifMu.Unlock()
+	if run == nil {
+		return nil
+	}
+	snap := run.snapshot()
+	return &snap
+}
+
+// startWrappedNotificationBroadcast idempotently broadcasts a published
+// Wrapped campaign across all supported channels: site-wide announcement,
+// in-app /notifications item (and toast), queued email and browser web push.
+// Every learner is deduplicated on (student_id, "wrapped:<year>").
+func (s *Server) startWrappedNotificationBroadcast(
+	ws storage.WrappedStore,
+	camp *storage.WrappedCampaign,
+	actorID string,
+	waitBudget time.Duration,
+) wrappedNotificationResult {
+	if camp == nil || camp.Status != wrapped.CampaignStatusPublished || camp.FrozenAt.IsZero() {
+		return wrappedNotificationResult{}
+	}
+	campCopy := *camp
+
+	var run *wrappedNotificationRun
+	s.wrappedNotifMu.Lock()
+	if s.wrappedNotifRuns == nil {
+		s.wrappedNotifRuns = make(map[int]*wrappedNotificationRun)
+	}
+	if existing := s.wrappedNotifRuns[campCopy.Year]; existing != nil {
+		existing.mu.Lock()
+		running := existing.running
+		existing.mu.Unlock()
+		if running {
+			run = existing
+		}
+	}
+	if run == nil {
+		run = &wrappedNotificationRun{
+			year:      campCopy.Year,
+			running:   true,
+			startedAt: time.Now().UTC(),
+			done:      make(chan struct{}),
+		}
+		s.wrappedNotifRuns[campCopy.Year] = run
+		go s.runWrappedNotificationBroadcast(ws, &campCopy, actorID, run)
+	}
+	s.wrappedNotifMu.Unlock()
+
+	if waitBudget > 0 {
+		timer := time.NewTimer(waitBudget)
+		defer timer.Stop()
+		select {
+		case <-run.done:
+		case <-timer.C:
+		}
+	}
+	return run.snapshot()
+}
+
+func (s *Server) ensureWrappedAnnouncement(year int, actorID string, now time.Time) (created, exists bool) {
+	aStore, ok := s.repo.(storage.AnnouncementStore)
+	if !ok {
+		return false, false
+	}
+	title, _ := notifications.WrappedReadyText(year)
+	items, err := aStore.ListAnnouncements()
+	if err != nil {
+		log.Printf("wrapped: list announcements for %d: %v", year, err)
+		return false, false
+	}
+	for _, item := range items {
+		if item.Published && strings.EqualFold(strings.TrimSpace(item.Title), title) {
+			return false, true
+		}
+	}
+	body := fmt.Sprintf(
+		"Your %d Mathua Wrapped is live. Open /wrapped?year=%d to walk through your learning story, 3D skyline, consistency map and shareable cards.",
+		year, year,
+	)
+	item, err := aStore.CreateAnnouncement(storage.Announcement{
+		Title:     title,
+		Body:      body,
+		Published: true,
+		CreatedAt: now,
+		CreatedBy: actorID,
+	})
+	if err != nil {
+		log.Printf("wrapped: create announcement for %d: %v", year, err)
+		return false, false
+	}
+	afterJSON, _ := json.Marshal(map[string]any{
+		"title": item.Title, "body": item.Body, "published": item.Published, "source": "wrapped.notify",
+	})
+	_, _ = s.repo.RecordAdminAudit(storage.AdminAuditRecord{
+		ActorID: actorID, Action: storage.ActionAnnouncementCreate,
+		EntityType: "announcement", EntityID: item.ID,
+		AfterJSON: string(afterJSON), CreatedAt: now.Format(time.RFC3339),
+	})
+	return true, true
+}
+
+func (s *Server) runWrappedNotificationBroadcast(
+	ws storage.WrappedStore,
+	camp *storage.WrappedCampaign,
+	actorID string,
+	run *wrappedNotificationRun,
+) {
+	defer func() {
+		run.mu.Lock()
+		run.running = false
+		run.finishedAt = time.Now().UTC()
+		snap := wrappedNotificationResult{
+			Year:                run.year,
+			Candidates:          run.candidates,
+			Processed:           run.processed,
+			Notified:            run.notified,
+			InAppSent:           run.inAppSent,
+			EmailQueued:         run.emailQueued,
+			PushQueued:          run.pushQueued,
+			SkippedAlreadySent:  run.skippedAlreadySent,
+			Failed:              run.failed,
+			AnnouncementCreated: run.announcementCreated,
+			AnnouncementExists:  run.announcementExists,
+		}
+		run.mu.Unlock()
+		log.Printf(
+			"wrapped: notify %d finished: candidates=%d notified=%d in_app=%d email_queued=%d push_queued=%d skipped=%d failed=%d announcement_created=%t",
+			snap.Year, snap.Candidates, snap.Notified, snap.InAppSent, snap.EmailQueued,
+			snap.PushQueued, snap.SkippedAlreadySent, snap.Failed, snap.AnnouncementCreated,
+		)
+		close(run.done)
+	}()
+
+	now := time.Now().UTC()
+	createdAnn, existsAnn := s.ensureWrappedAnnouncement(camp.Year, actorID, now)
+	run.mu.Lock()
+	run.announcementCreated = createdAnn
+	run.announcementExists = existsAnn
+	run.mu.Unlock()
+
+	nStore, ok := s.repo.(storage.NotificationStore)
+	if !ok {
+		return
+	}
+	recipients, err := ws.ListWrappedRegisteredRecipients(camp.WindowStart, camp.WindowEnd)
+	if err != nil {
+		log.Printf("wrapped: list notify recipients for %d: %v", camp.Year, err)
+		run.mu.Lock()
+		run.failed = 1
+		run.mu.Unlock()
+		return
+	}
+	run.mu.Lock()
+	run.candidates = len(recipients)
+	run.mu.Unlock()
+	if len(recipients) == 0 {
+		return
+	}
+
+	title, body := notifications.WrappedReadyText(camp.Year)
+	dedupeKey := fmt.Sprintf("wrapped:%d", camp.Year)
+	href := fmt.Sprintf("/wrapped?year=%d", camp.Year)
+	emailAvailable := mailer.Configured()
+
+	workers := s.wrappedMaterializationWorkers()
+	if workers > len(recipients) {
+		workers = len(recipients)
+	}
+	jobs := make(chan storage.WrappedNotifyRecipient, workers*2)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for rec := range jobs {
+				notifID := randomNotificationID()
+				created, err := nStore.CreateNotification(&storage.Notification{
+					ID:        notifID,
+					StudentID: rec.StudentID,
+					Kind:      notifications.WrappedKind,
+					DedupeKey: dedupeKey,
+					Title:     title,
+					Body:      body,
+					Href:      href,
+					CreatedAt: now,
+				})
+				if err != nil {
+					log.Printf("wrapped: notify create (%d, %s): %v", camp.Year, rec.StudentID, err)
+					run.mu.Lock()
+					run.processed++
+					run.failed++
+					run.mu.Unlock()
+					continue
+				}
+				if !created {
+					run.mu.Lock()
+					run.processed++
+					run.skippedAlreadySent++
+					run.mu.Unlock()
+					continue
+				}
+
+				prefs, prefsErr := nStore.EnsureNotificationPreferences(rec.StudentID, now)
+				if prefsErr != nil {
+					log.Printf("wrapped: notify prefs (%d, %s): %v", camp.Year, rec.StudentID, prefsErr)
+				}
+
+				inAppSent := 0
+				if prefs == nil || prefs.InAppEnabled {
+					if _, derr := nStore.CreateNotificationDelivery(&storage.NotificationDelivery{
+						NotificationID: notifID,
+						Channel:        storage.NotificationChannelInApp,
+						Status:         storage.NotificationDeliverySent,
+						SentAt:         now,
+						ProviderID:     "app",
+					}); derr != nil {
+						log.Printf("wrapped: notify in-app delivery (%d, %s): %v", camp.Year, rec.StudentID, derr)
+					} else {
+						inAppSent = 1
+					}
+				}
+
+				paused := prefs != nil && prefs.PausedUntil != nil && prefs.PausedUntil.After(now)
+				emailQueued := 0
+				if !paused && emailAvailable && prefs != nil && prefs.EmailEnabled && rec.HasVerifiedEmail {
+					if _, derr := nStore.CreateNotificationDelivery(&storage.NotificationDelivery{
+						NotificationID: notifID,
+						Channel:        storage.NotificationChannelEmail,
+						Status:         storage.NotificationDeliveryPending,
+						NextAttemptAt:  now,
+					}); derr != nil {
+						log.Printf("wrapped: notify email delivery (%d, %s): %v", camp.Year, rec.StudentID, derr)
+					} else {
+						emailQueued = 1
+					}
+				}
+
+				pushQueued := 0
+				if !paused && prefs != nil && prefs.PushEnabled {
+					if _, derr := nStore.CreateNotificationDelivery(&storage.NotificationDelivery{
+						NotificationID: notifID,
+						Channel:        storage.NotificationChannelPush,
+						Status:         storage.NotificationDeliveryPending,
+						NextAttemptAt:  now,
+					}); derr != nil {
+						log.Printf("wrapped: notify push delivery (%d, %s): %v", camp.Year, rec.StudentID, derr)
+					} else {
+						pushQueued = 1
+					}
+				}
+
+				run.mu.Lock()
+				run.processed++
+				run.notified++
+				run.inAppSent += inAppSent
+				run.emailQueued += emailQueued
+				run.pushQueued += pushQueued
+				run.mu.Unlock()
+			}
+		}()
+	}
+
+	for _, rec := range recipients {
+		jobs <- rec
+	}
+	close(jobs)
+	wg.Wait()
 }
 
 // GET /api/wrapped?year=2026
@@ -612,12 +1177,14 @@ func (s *Server) handleAdminWrapped(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, map[string]any{
-		"year":                year,
-		"campaign":            campaignAdminProjection(camp),
-		"campaigns":           campaignListProjection(campaigns),
-		"coverage":            coverage,
-		"cohort":              cohortSummary,
-		"leaderboard_history": lbHistory,
+		"year":                   year,
+		"campaign":               campaignAdminProjection(camp),
+		"campaigns":              campaignListProjection(campaigns),
+		"coverage":               coverage,
+		"cohort":                 cohortSummary,
+		"materialization":        s.wrappedMaterializationSnapshot(year),
+		"notification_broadcast": s.wrappedNotificationSnapshot(year),
+		"leaderboard_history":    lbHistory,
 		"health": map[string]any{
 			"stale_version_rows":      coverage.StaleVersionRows,
 			"corrupt_payload_rows":    corruptPayloads,
@@ -734,7 +1301,7 @@ func (s *Server) handleAdminWrappedFreeze(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	materialized := s.materializeAllWrappedSnapshots(ws, saved)
+	materialized := s.startWrappedMaterialization(ws, saved, s.wrappedMaterializationWait())
 	afterJSON, _ := json.Marshal(map[string]any{
 		"campaign":              campaignAdminProjection(saved),
 		"ranked_learners":       cohortStats.RankedLearners,
@@ -827,8 +1394,13 @@ func (s *Server) handleAdminWrappedPublish(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var materialized wrappedMaterializationResult
+	var broadcast *wrappedNotificationResult
 	if saved.Status == wrapped.CampaignStatusPublished {
-		materialized = s.materializeAllWrappedSnapshots(ws, saved)
+		materialized = s.startWrappedMaterialization(ws, saved, s.wrappedMaterializationWait())
+		if req.Published != nil && *req.Published {
+			res := s.startWrappedNotificationBroadcast(ws, saved, a.ID, s.wrappedMaterializationWait())
+			broadcast = &res
+		}
 	}
 	afterJSON, _ := json.Marshal(campaignAdminProjection(saved))
 	if _, aerr := s.repo.RecordAdminAudit(storage.AdminAuditRecord{
@@ -843,8 +1415,66 @@ func (s *Server) handleAdminWrappedPublish(w http.ResponseWriter, r *http.Reques
 	}
 
 	writeJSON(w, map[string]any{
-		"campaign":        campaignAdminProjection(saved),
-		"materialization": materialized,
+		"campaign":               campaignAdminProjection(saved),
+		"materialization":        materialized,
+		"notification_broadcast": broadcast,
+	})
+}
+
+// POST /api/admin/wrapped/notify
+// Idempotently broadcasts a published Wrapped campaign across announcements,
+// in-app notifications, email and browser web push.
+func (s *Server) handleAdminWrappedNotify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ws, ok := s.wrappedStore()
+	if !ok {
+		writeError(w, "wrapped store unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		Year int `json:"year"`
+	}
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeError(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+	year := req.Year
+	if year == 0 {
+		year = defaultWrappedYear
+	}
+	if year < 2024 || year > 2100 {
+		writeError(w, "year must be between 2024 and 2100", http.StatusBadRequest)
+		return
+	}
+	existing, err := ws.GetWrappedCampaign(year)
+	if err != nil {
+		writeError(w, "failed to read campaign", http.StatusInternalServerError)
+		return
+	}
+	if existing == nil || existing.FrozenAt.IsZero() || existing.Status != wrapped.CampaignStatusPublished {
+		writeError(w, "publish the Wrapped campaign before notifying learners", http.StatusConflict)
+		return
+	}
+
+	a := actorFrom(r)
+	broadcast := s.startWrappedNotificationBroadcast(ws, existing, a.ID, s.wrappedMaterializationWait())
+	afterJSON, _ := json.Marshal(broadcast)
+	if _, aerr := s.repo.RecordAdminAudit(storage.AdminAuditRecord{
+		ActorID:    a.ID,
+		Action:     "wrapped.notify",
+		EntityType: "wrapped_campaign",
+		EntityID:   strconv.Itoa(year),
+		AfterJSON:  string(afterJSON),
+	}); aerr != nil {
+		log.Printf("admin wrapped notify audit: %v", aerr)
+	}
+
+	writeJSON(w, map[string]any{
+		"year":                   year,
+		"notification_broadcast": broadcast,
 	})
 }
 

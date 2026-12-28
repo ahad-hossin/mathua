@@ -30,6 +30,8 @@ const KIND_LABELS: Record<string, string> = {
   study: 'Study reminder',
   milestone: 'Milestone',
   inactivity: 'Reminder',
+  wrapped: 'Mathua Wrapped',
+  direct_message: 'Message',
 }
 
 const REPORT_STATUS: Record<string, string> = {
