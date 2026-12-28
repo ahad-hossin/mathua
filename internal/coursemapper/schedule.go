@@ -12,7 +12,7 @@ import (
 // finds nothing there, so the document used to fall back to one topic per
 // printed line. This parser reads the schedule shape instead.
 var (
-	weekdayLeadRE  = regexp.MustCompile(`(?i)^(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?,?\s*`)
+	weekdayLeadRE  = regexp.MustCompile(`(?i)^(?:mon(?:day)?|tue(?:s|sday)?|wed(?:s|nesday)?|thu(?:rs?|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b\.?,?\s*`)
 	monthLeadRE    = regexp.MustCompile(`(?i)^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:\s*,?\s*\d{4})?\s*`)
 	dayLeadRE      = regexp.MustCompile(`^\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\s*`)
 	scheduleStopRE = regexp.MustCompile(`(?i)^(?:grading|assessment|course policies|policies|academic integrity|office hours|resources|materials|learning outcomes|prerequisites)\b`)

@@ -1,6 +1,7 @@
 package coursemapper
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -67,6 +68,29 @@ func TestScheduleTopicsReadsALeadingDateList(t *testing.T) {
 		if low == "holiday" || low == "review" || low == "final exam" {
 			t.Errorf("event row became a topic: %q", topic.Name)
 		}
+	}
+}
+
+// "Monotone" and "Friction" start with the letters of a weekday. The parser cut
+// the first word off such a topic, and it replaced "Monomials" with the line
+// below it.
+func TestScheduleTopicsKeepsAWordThatStartsLikeAWeekday(t *testing.T) {
+	pages := []PageText{{Page: 1, Text: strings.Join([]string{
+		"January 12  Monotone sequences",
+		"February 2  Friction and inclined planes",
+		"March 3  Monomials",
+		"Homework 3 is due",
+		"Thursday, March 5  Factoring",
+		"Mar 10 Tues. Sunk costs",
+		"3/12 Weds Wedge products",
+	}, "\n")}}
+	got := names(parseScheduleTopics(pages))
+	want := []string{
+		"Monotone sequences", "Friction and inclined planes", "Monomials",
+		"Factoring", "Sunk costs", "Wedge products",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("topics = %q, want %q", got, want)
 	}
 }
 
