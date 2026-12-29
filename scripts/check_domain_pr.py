@@ -173,6 +173,7 @@ def main():
     if not is_domain_pr(body, labels):
         print("not a Mathua Domains PR; skipping")
         return 0
+    label_error = None
     if args.apply_labels:
         tracks = checked_tracks(body)
         to_add = [TRACK_LABELS[t] for t in tracks if TRACK_LABELS[t] not in labels]

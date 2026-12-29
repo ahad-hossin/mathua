@@ -1,5 +1,9 @@
 import importlib.util
+import json
 import pathlib
+import subprocess
+import sys
+import tempfile
 import unittest
 
 MODULE_PATH = pathlib.Path(__file__).with_name("check_domain_pr.py")
@@ -31,6 +35,29 @@ VALID = """## Mathua Domains Checklist
 class DomainPRCheckTest(unittest.TestCase):
     def test_valid_lesson_pr_passes(self):
         self.assertEqual(CHECK.validate(VALID, ["track:lesson", "needs-math-review"]), [])
+
+    def test_apply_labels_with_existing_labels_succeeds(self):
+        event = {
+            "pull_request": {
+                "number": 1,
+                "body": VALID,
+                "labels": [{"name": "track:lesson"}, {"name": "needs-math-review"}],
+            }
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as handle:
+            json.dump(event, handle)
+            event_path = handle.name
+        try:
+            result = subprocess.run(
+                [sys.executable, str(MODULE_PATH), "--event", event_path, "--apply-labels"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        finally:
+            pathlib.Path(event_path).unlink(missing_ok=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertIn("Mathua Domains PR check passed", result.stdout)
 
     def test_missing_linked_issue_and_track_label_fail(self):
         body = VALID.replace("#516", "")
